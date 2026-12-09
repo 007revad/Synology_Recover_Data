@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2002
 #---------------------------------------------------------------------------------------
 # Recover data from Synology drives using a computer
 #
@@ -127,24 +126,22 @@ done
 
 install_executable(){ 
     # $1 is mdadm, lvm2 or btrfs-progs
-    code=""
+    code=0
     if [[ $aptget_updated != "yes" ]]; then
         apt-get update > /dev/null 2>&1
         aptget_updated="yes"
     fi
-    if [[ $1 == "lvm2" ]] && [[ $linux_version == "18.04" ]]; then
+    if [[ $1 == "lvm2" && $linux_version == "18.04" ]]; then
         # Ubuntu 18.04 needs the full lvm2 installed
-        apt-get install -y "lvm2" 1>/dev/null
-        code="$?"
+        apt-get install -y "lvm2" 1>/dev/null || code="$?"
     else
         # https://stackoverflow.com/questions/1298066/how-can-i-check-if-a-package-is-installed-and-install-it-if-not
         if ! dpkg-query -s "$1" >/dev/null; then
             echo -e "\n${Cyan}Installing $1${Off}"
-            apt-get install -y "$1" 1>/dev/null
-            code="$?"
+            apt-get install -y "$1" 1>/dev/null || code="$?"
         fi
     fi
-    if [[ $code -gt "0" ]]; then
+    if (( code != 0 )); then
         ding
         echo -e "${Error}Error $code${Off} Failed to install $1"
     fi
@@ -161,22 +158,25 @@ get_syno_info(){
     # Get base devices from member drives (e.g. /dev/sdb5 -> /dev/sdb)
     # Then try partition 1 on each as the system partition
     for drive in "${member_drives[@]}"; do
-        base_dev=$(echo "$drive" | sed 's/[0-9]*$//')
+        base_dev="${drive%"${drive##*[!0-9]}"}"
+
         sys_dev="${base_dev}1"
         [[ ! -b "$sys_dev" ]] && continue
 
         # Try btrfs first (newer DSM), then ext4 (older DSM)
         local mounted=0
-        if mount -t btrfs -o ro,noexec "$sys_dev" "$tmp_dir" 2>/dev/null; then
-            mounted=1
-        elif mount -t ext4 -o ro,noexec "$sys_dev" "$tmp_dir" 2>/dev/null; then
-            mounted=1
-        fi
+        local mount_type
+        for mount_type in btrfs ext4; do
+            if mount -t "$mount_type" -o ro,noexec "$sys_dev" "$tmp_dir" 2>/dev/null; then
+                mounted=1
+                break
+            fi
+        done
 
-        if [[ $mounted -eq 1 ]]; then
+        if (( mounted == 1 )); then
             version_file="${tmp_dir}/etc.defaults/VERSION"
             synoinfo_file="${tmp_dir}/etc.defaults/synoinfo.conf"
-            if [[ -f "$version_file" ]] && [[ -f "$synoinfo_file" ]]; then
+            if [[ -f "$version_file" && -f "$synoinfo_file" ]]; then
                 productversion=$(grep "^productversion=" "$version_file" | cut -d'"' -f2)
                 base=$(grep "^base=" "$version_file" | cut -d'"' -f2)
                 nano=$(grep "^nano=" "$version_file" | cut -d'"' -f2)
@@ -186,7 +186,7 @@ get_syno_info(){
                 [[ -z "$os_name" ]] && os_name="DSM"
                 # Build version string
                 version_str="${os_name} ${productversion}-${base}"
-                [[ -n "$nano" ]] && [[ "$nano" != "0" ]] && version_str+=" Update ${nano}"
+                [[ -n "$nano" && "$nano" != "0" ]] && version_str+=" Update ${nano}"
                 echo -e "\nNAS model:      ${Cyan}${model}${Off}"
                 echo -e "NAS OS version: ${Cyan}${version_str}${Off}"
                 umount -l "$tmp_dir"
@@ -256,13 +256,13 @@ if [[ ! -x "$MDADM_BINARY" ]]; then
     for f in "${mdadm_src}"/*.c; do
         sed -i '1s/^/#include <sys\/sysmacros.h>\n/' "$f"
     done
+    code=0
     make -C "$mdadm_src" \
         LDFLAGS="-static" \
         CFLAGS="-Wall -Wstrict-prototypes -ggdb -DNO_COROSYNC -DNO_DLM -D_GNU_SOURCE" \
-        >> "$mdadm_log" 2>&1
-    code="$?"
+        >> "$mdadm_log" 2>&1 || code="$?"
 
-    if [[ $code -gt "0" ]] || [[ ! -x "$MDADM_BINARY" ]]; then
+    if (( code != 0 )) || [[ ! -x "$MDADM_BINARY" ]]; then
         ding
         echo -e "${Error}ERROR${Off} Failed to compile mdadm! See $mdadm_log"
         exit 1
@@ -312,27 +312,29 @@ if [[ ! -s "/usr/lib/${lib_arch}/libdevmapper.a" ]]; then
 
     # Configure and build just device-mapper
     echo "Configuring..." | tee -a "$lvm2_log"
-    (cd "$lvm2_src" && ./configure \
-        --enable-static_link \
-        --disable-selinux \
-        --disable-udev-systemd-background-jobs \
-        --with-cache=none \
-        --with-mirrors=none \
-        --with-snapshots=none \
-        --disable-readline \
-        --disable-libaio \
-        >> "$lvm2_log" 2>&1)
-    code="$?"
+    code=0
+    (
+        cd "$lvm2_src" &&
+        ./configure \
+            --enable-static_link \
+            --disable-selinux \
+            --disable-udev-systemd-background-jobs \
+            --with-cache=none \
+            --with-mirrors=none \
+            --with-snapshots=none \
+            --disable-readline \
+            --disable-libaio \
+            >> "$lvm2_log" 2>&1
+    ) || code="$?"
 
-    if [[ $code -gt "0" ]]; then
+    if (( code != 0 )); then
         ding
         echo -e "${Error}ERROR${Off} Failed to configure lvm2! See $lvm2_log"
         exit 1
     fi
 
     echo "Compiling libdevmapper.a..." | tee -a "$lvm2_log"
-    make -C "$lvm2_src" device-mapper >> "$lvm2_log" 2>&1
-    code="$?"
+    make -C "$lvm2_src" device-mapper >> "$lvm2_log" 2>&1 || code="$?"
 
     if [[ ! -s "${lvm2_src}/libdm/ioctl/libdevmapper.a" ]]; then
         ding
@@ -404,13 +406,16 @@ if [[ ! -x "$CRYPTSETUP_BINARY" ]]; then
 
     # Configure and compile
     echo "Configuring..." | tee -a "$cryptsetup_log"
-    (cd "$cryptsetup_src" && ./configure \
-        --enable-static-cryptsetup \
-        --disable-shared \
-        --disable-ssh-token \
-        >> "$cryptsetup_log" 2>&1)
-    code="$?"
-    if [[ $code -gt "0" ]]; then
+    code=0
+    (
+        cd "$cryptsetup_src" &&
+        ./configure \
+            --enable-static-cryptsetup \
+            --disable-shared \
+            --disable-ssh-token \
+            >> "$cryptsetup_log" 2>&1
+    ) || code="$?"
+    if (( code != 0 )); then
         ding
         echo -e "${Error}ERROR${Off} Failed to configure cryptsetup! See $cryptsetup_log"
         exit 1
@@ -426,9 +431,12 @@ if [[ ! -x "$CRYPTSETUP_BINARY" ]]; then
     touch "${cryptsetup_src}/Makefile"
 
     echo "Compiling..." | tee -a "$cryptsetup_log"
-    (cd "$cryptsetup_src" && make cryptsetup.static >> "$cryptsetup_log" 2>&1)
-    code="$?"
-    if [[ $code -gt "0" ]] || [[ ! -x "${cryptsetup_src}/cryptsetup.static" ]]; then
+    code=0
+    (
+        cd "$cryptsetup_src" &&
+        make cryptsetup.static >> "$cryptsetup_log" 2>&1
+    ) || code="$?"
+    if (( code != 0 )) || [[ ! -x "${cryptsetup_src}/cryptsetup.static" ]]; then
         ding
         echo -e "${Error}ERROR${Off} Failed to compile cryptsetup! See $cryptsetup_log"
         exit 1
@@ -477,7 +485,7 @@ if [[ -x "$MDADM_BINARY" ]]; then
     get_syno_info
 
     # Disable standby timers on source drives
-    if [[ ${#member_drives[@]} -gt 0 ]]; then
+    if (( ${#member_drives[@]} > 0 )); then
         echo -e "\nDisabling standby timers on source drives"
         for dev in "${member_drives[@]}"; do
             hdparm -S 0 "$dev" 2>/dev/null && echo "  $dev: standby disabled"
@@ -507,8 +515,7 @@ if lvs | grep 'volume_' >/dev/null; then
     # /dev/${VG}/${LV}
     # /dev/vg1/volume_1
     for d in "${array[@]}"; do
-        LV="$(echo -n "$d" | awk '{print $1}')"
-        VG="$(echo -n "$d" | awk '{print $2}')"
+        read -r LV VG _ <<< "$d"
         device_paths+=("/dev/$VG/$LV")
     done
 elif lvs | grep -E 'vg[0-9][0-9][0-9][0-9]' >/dev/null; then
@@ -519,25 +526,24 @@ elif lvs | grep -E 'vg[0-9][0-9][0-9][0-9]' >/dev/null; then
     # /dev/${VG}/${LV}
     # /dev/vg1000/lv
     for d in "${array[@]}"; do
-        LV="$(echo -n "$d" | awk '{print $1}')"
-        VG="$(echo -n "$d" | awk '{print $2}')"
+        read -r LV VG _ <<< "$d"
         device_paths+=("/dev/$VG/$LV")
     done
 else
     # Classic RAID with single volume
-    readarray -t array < <(cat /proc/mdstat | grep '^md' | awk '{print $1}')
+    readarray -t array < <(grep '^md' /proc/mdstat | awk '{print $1}')
 
     # /dev/${md}
     # /dev/md4
     for d in "${array[@]}"; do
-        if [[ $d != "md0" ]] && [[ $d != "md1" ]]; then
+        if [[ $d != "md0" && $d != "md1" ]]; then
             device_paths+=("/dev/$d")
         fi
     done
 fi
 
 # Ask user which device they want to mount (if there's more than 1)
-if [[ ${#device_paths[@]} -gt "1" ]]; then
+if (( ${#device_paths[@]} > 1 )); then
     echo ""
     PS3="Select the volume to mount: "
     select device_path in "${device_paths[@]}"; do
@@ -554,7 +560,7 @@ if [[ ${#device_paths[@]} -gt "1" ]]; then
             echo "Invalid choice!"
         fi
     done
-elif [[ ${#device_paths[@]} -eq "1" ]]; then
+elif (( ${#device_paths[@]} == 1 )); then
     device_path="${device_paths[0]}"
 else
     ding
@@ -580,7 +586,7 @@ get_mount_dir(){
             maybe_encripted="yes"
             ;;
         /dev/vg*/lv)
-            mount_dir="$(echo "$1" | cut -d"/" -f3)"
+            IFS='/' read -r _ _ mount_dir _ <<< "$1"
             ;;
     esac
 }
@@ -619,7 +625,7 @@ get_rkeys(){
 
 select_rkey(){ 
     echo ""
-    if [[ ${#rkeys[@]} -gt 1 ]]; then
+    if (( ${#rkeys[@]} > 1 )); then
         PS3="Select the correct recovery key: "
         select recovery_key in "${rkeys[@]}"; do
             if [[ $recovery_key ]]; then
@@ -635,7 +641,7 @@ select_rkey(){
                 echo "Invalid choice!"
             fi
         done
-    elif [[ ${#rkeys[@]} -eq 1 ]]; then
+    elif (( ${#rkeys[@]} == 1 )); then
         recovery_key=${rkeys[0]}
         echo -e "Using recovery key: $recovery_key"
     else
@@ -656,18 +662,18 @@ if [[ $maybe_encripted == "yes" ]]; then
 
         # Decode recovery key to file
         base64_decode_output_path="${recovery_key%.*}"
-        base64 --decode "${recovery_key}" > "${base64_decode_output_path}"
-        code="$?"
-        if [[ $code -gt "0" ]]; then
+        code=0
+        base64 --decode "${recovery_key}" > "${base64_decode_output_path}" || code="$?"
+        if (( code != 0 )); then
             ding
             echo -e "Line ${LINENO}: ${Error}ERROR $code${Off} Decoding recovery key failed!"
             exit 1
         fi
 
         # Test recovery key
-        "$CRYPTSETUP_BINARY" open --test-passphrase "$device_path" -S 1 -d "${base64_decode_output_path}"
-        code="$?"
-        if [[ $code -gt "0" ]]; then
+        code=0
+        "$CRYPTSETUP_BINARY" open --test-passphrase "$device_path" -S 1 -d "${base64_decode_output_path}" || code="$?"
+        if (( code != 0 )); then
             ding
             echo -e "Line ${LINENO}: ${Error}ERROR $code${Off} Testing recovery key failed!"
             exit 1
@@ -683,9 +689,9 @@ if [[ $maybe_encripted == "yes" ]]; then
             dmsetup remove -f "/dev/mapper/$cryptvol"
         fi
 
-        "$CRYPTSETUP_BINARY" open --allow-discards "$device_path" "$cryptvol" -S 1 -d "${base64_decode_output_path}"
-        code="$?"
-        #if [[ $code -gt "0" ]]; then exit 1; fi
+        code=0
+        "$CRYPTSETUP_BINARY" open --allow-discards "$device_path" "$cryptvol" -S 1 -d "${base64_decode_output_path}" || code="$?"
+        #if (( code !=0 )); then exit 1; fi
 
         # Set device_path
         device_path="/dev/mapper/$cryptvol"
@@ -739,8 +745,8 @@ load_btrfs_module
 # NEED TO MOUNT EACH DEVICE PATH IN ARRAY IF ALL SELECTED
 # Mount the volume as read only
 echo -e "\nMounting volume(s)"
-mount "${device_path}" "${mount_path}/${mount_dir}" -o ro,users
-code="$?"
+code=0
+mount "${device_path}" "${mount_path}/${mount_dir}" -o ro,users || code="$?"
 #
 # mount has the following return codes (the bits can be ORed):
 # 0 success
@@ -753,11 +759,12 @@ code="$?"
 # 64 some mount succeeded
 
 # Finished
-if [[ $code -gt "0" ]]; then
+if (( code != 0 )); then
     ding
     echo -e "${Error}ERROR${Off} $code Failed to mount volume!\n"
     echo -e "Last 20 kernel log lines (dmesg):"
     dmesg | tail -20
+    exit "$code"
 else
     # Successful mount has null exit code
     echo -e "\nThe volume is now mounted as ${Cyan}read only.${Off}\n"
@@ -766,6 +773,3 @@ else
     echo -e "- Files > ${Cyan}${mount_dir}${Off}"
     echo -e "- ${Cyan}${mount_path}/${mount_dir}${Off} via Terminal\n"
 fi
-
-exit
-
