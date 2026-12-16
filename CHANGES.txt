@@ -1,3 +1,6 @@
+v2.0.24
+- Code cleanup.
+
 v2.0.23
 - Added showing volume's detected file system type.
 - Added showing the last 20 kernel log lines if mounting the volume failed.
